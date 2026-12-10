@@ -14,6 +14,9 @@ const PHOTON_CONFIG = {
 const MAX_RECURSION_DEPTH = 100; // Max 100 itérations = 3000 brevets max
 // Géoplateforme (IGN) : géocodeur officiel français, sans clé, utilisé en premier pour les départs en France
 const GEOPF_URL = 'https://data.geopf.fr/geocodage/search';
+// Open-Meteo (données GeoNames) : gratuit, sans clé, ne connaît que les noms de villes.
+// Utilisé avant Photon pour les départs hors de France
+const OPEN_METEO_URL = 'https://geocoding-api.open-meteo.com/v1/search';
 // Photon indisponible (429, 403 aux IP de Supabase, 5xx, réseau) : erreur temporaire, les brevets
 // concernés ne sont pas marqués comme échoués, la prochaine synchro les reprendra
 class PhotonUnavailableError extends Error {}
@@ -57,6 +60,112 @@ function normalize(text: string): string {
     return text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
+// Nom de pays (anglais, français, allemand, espagnol, italien) → code ISO, construit à partir d'Intl
+const COUNTRY_ALIASES: Record<string, string> = {
+    'usa': 'us', 'uk': 'gb', 'czech republic': 'cz', 'hong kong': 'hk', 'macau': 'mo', 'russia': 'ru', 'south korea': 'kr'
+};
+function normalizeCountry(name: string): string {
+    return normalize(name).replace(/\b(the|and|et|und|y|e)\b/g, ' ').replace(/\s+/g, ' ').trim();
+}
+const COUNTRY_NAME_TO_ISO: Map<string, string> = (() => {
+    const map = new Map<string, string>();
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    for (const locale of ['en', 'fr', 'de', 'es', 'it']) {
+        const names = new Intl.DisplayNames([locale], { type: 'region', fallback: 'none' });
+        for (const a of letters) {
+            for (const b of letters) {
+                const name = names.of(a + b);
+                if (name) map.set(normalizeCountry(name), (a + b).toLowerCase());
+            }
+        }
+    }
+    for (const [name, code] of Object.entries({ ...COUNTRY_CODES, ...COUNTRY_ALIASES })) {
+        map.set(normalizeCountry(name), code);
+    }
+    return map;
+})();
+
+// Abréviations de régions utilisées par les calendriers américain et australien
+const REGION_ABBREVIATIONS: Record<string, Record<string, string>> = {
+    us: {
+        AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut',
+        DE: 'Delaware', DC: 'District of Columbia', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois',
+        IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana', ME: 'Maine', MD: 'Maryland',
+        MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana',
+        NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York',
+        NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania',
+        RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah',
+        VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming'
+    },
+    au: {
+        NSW: 'New South Wales', VIC: 'Victoria', QLD: 'Queensland', WA: 'Western Australia', SA: 'South Australia',
+        TAS: 'Tasmania', ACT: 'Australian Capital Territory', NT: 'Northern Territory'
+    }
+};
+
+// "Gävleborgs Län" et "Gävleborg", "Moscow region" et "Moscow" désignent la même région
+function normalizeRegion(name: string): string {
+    return normalize(name).replace(/\b(region|lan|kommun|county|prefecture|province|oblast|state|district)\b/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function regionsMatch(a: string, b: string): boolean {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // Inclusion seulement pour des noms assez longs ("lot" ne doit pas valider "charlotte")
+    return Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a));
+}
+
+// Cherche la ville dans le pays indiqué. Quand la région ou le département sont renseignés, ils doivent
+// confirmer le résultat ; sinon on ne retient qu'une ville qui domine nettement ses homonymes.
+// Dans le doute on ne renvoie rien : Photon prend le relais
+async function geocodeWithOpenMeteo(city: string, country: string | null, region: string | null, department: string | null) {
+    const countryCode = country ? COUNTRY_NAME_TO_ISO.get(normalizeCountry(country)) : null;
+    if (!countryCode) return null;
+    try {
+        const response = await fetch(`${OPEN_METEO_URL}?name=${encodeURIComponent(city)}&countryCode=${countryCode.toUpperCase()}&count=10&language=en&format=json`);
+        if (!response.ok) {
+            console.error(`Open-Meteo error for ${city}: ${response.status} ${response.statusText}`);
+            return null;
+        }
+        const { results } = await response.json();
+        const wantedName = normalize(city);
+        const population = (result) => result.population || 0;
+        const hasWantedName = (result) => normalize(result.name || '') === wantedName;
+        // Lieux habités du bon pays (ni quartiers PPLX, ni montagnes ou aéroports), portant ce nom ; un autre
+        // nom n'est admis que pour une grande ville (Bangalore → Bengaluru), et seulement si la région le confirme
+        const candidates = (results || []).filter((result) => {
+            if ((result.country_code || '').toLowerCase() !== countryCode) return false;
+            const featureCode = result.feature_code || '';
+            if (!featureCode.startsWith('PPL') || featureCode === 'PPLX') return false;
+            const isMajor = /^PPL(A|A2|C)$/.test(featureCode) || population(result) >= 50000;
+            return hasWantedName(result) || isMajor;
+        }).sort((a, b) => population(b) - population(a));
+        if (candidates.length === 0) return null;
+
+        const abbreviations = REGION_ABBREVIATIONS[countryCode] || {};
+        const hints = [region, department]
+            .filter((hint) => hint && COUNTRY_NAME_TO_ISO.get(normalizeCountry(hint)) !== countryCode)
+            .flatMap((hint) => hint.split('/'))
+            .map((hint) => normalizeRegion(abbreviations[hint.trim().toUpperCase()] || hint))
+            .filter(Boolean);
+        let match = null;
+        if (hints.length > 0) {
+            match = candidates.find((result) =>
+                [result.admin1, result.admin2].some((admin) =>
+                    admin && hints.some((hint) => regionsMatch(normalizeRegion(admin), hint))));
+        } else {
+            const [first, second] = candidates.filter(hasWantedName);
+            const dominates = first && population(first) >= 1000 && (!second || population(first) >= 5 * population(second));
+            if (dominates) match = first;
+        }
+        if (!match) return null;
+        return { latitude: match.latitude, longitude: match.longitude };
+    } catch (error) {
+        console.error(`Open-Meteo unreachable for ${city}:`, error);
+        return null;
+    }
+}
+
 // Cherche la commune puis retient celle du bon département (plusieurs communes portent le même nom)
 async function geocodeFrenchCity(city: string, department: string | null) {
     try {
@@ -90,6 +199,9 @@ async function geocodeAddress(city, department, country, region, photonAvailable
     }
     if (country && areSameCountry(country, 'France')) {
         const coords = await geocodeFrenchCity(city, department);
+        if (coords) return coords;
+    } else {
+        const coords = await geocodeWithOpenMeteo(city, country, region, department);
         if (coords) return coords;
     }
     if (!photonAvailable) {
@@ -179,17 +291,16 @@ Deno.serve(async (req) => {
         const limit = parseInt(url.searchParams.get('limit') || '30');
         const year = url.searchParams.get('year');
         const depth = parseInt(url.searchParams.get('depth') || '1');
-        // photon=off : un lot précédent a trouvé Photon indisponible, on ne traite plus que la France (Géoplateforme)
+        // photon=off : un lot précédent a trouvé Photon indisponible, inutile de le réessayer à chaque lot
         let photonAvailable = url.searchParams.get('photon') !== 'off';
-        const franceOnly = !photonAvailable;
-        console.log(`🔵 Batch depth: ${depth}/${MAX_RECURSION_DEPTH}, limit: ${limit}, photon: ${photonAvailable ? 'on' : 'off'}`);
+        // skip : brevets laissés en attente de Photon par les lots précédents (non marqués, donc
+        // toujours renvoyés par la requête) ; on les saute pour traiter les suivants
+        const skip = parseInt(url.searchParams.get('skip') || '0');
+        console.log(`🔵 Batch depth: ${depth}/${MAX_RECURSION_DEPTH}, limit: ${limit}, photon: ${photonAvailable ? 'on' : 'off'}, skip: ${skip}`);
         // Initialize Supabase client
         const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
         // Get brevets without coordinates, with at least ville_depart, and not yet tried
-        let query = supabase.from('brevets').select('id, ville_depart, departement, pays, region').is('latitude', null).is('last_geocoding_try', null).not('ville_depart', 'is', null).neq('ville_depart', 'Pas encore déterminée').limit(limit);
-        if (franceOnly) {
-            query = query.eq('pays', 'France');
-        }
+        let query = supabase.from('brevets').select('id, ville_depart, departement, pays, region').is('latitude', null).is('last_geocoding_try', null).not('ville_depart', 'is', null).neq('ville_depart', 'Pas encore déterminée').order('id').range(skip, skip + limit - 1);
         if (year) {
             const yearStart = `${year}-01-01`;
             const yearEnd = `${year}-12-31`;
@@ -257,7 +368,7 @@ Deno.serve(async (req) => {
                 }
             } catch (error) {
                 if (error instanceof PhotonUnavailableError) {
-                    // Brevet laissé tel quel (non marqué) ; on poursuit le lot pour les départs en France
+                    // Brevet laissé tel quel (non marqué) ; on poursuit le lot avec les autres géocodeurs
                     if (photonAvailable) console.warn(`⚠️ ${error.message}, Photon disabled for the rest of the run`);
                     photonAvailable = false;
                     skippedCount++;
@@ -275,25 +386,21 @@ Deno.serve(async (req) => {
             }
         }
         // Vérifier s'il reste des brevets à géocoder (sans coordonnées ET jamais essayé)
-        let remainingQuery = supabase
+        const { count: remainingCount } = await supabase
             .from('brevets')
             .select('id', { count: 'exact', head: true })
             .is('latitude', null)
             .is('last_geocoding_try', null)
             .not('ville_depart', 'is', null)
             .neq('ville_depart', 'Pas encore déterminée');
-        // Sans Photon, seuls les départs en France peuvent encore être traités par les lots suivants
-        if (!photonAvailable) {
-            remainingQuery = remainingQuery.eq('pays', 'France');
-        }
-        const { count: remainingCount } = await remainingQuery;
         const remaining = remainingCount || 0;
-        // Un lot qui n'a rien traité (tout est en attente de Photon) ne doit pas se relancer en boucle
-        const madeProgress = geocodedCount + errorCount > 0;
+        // Les brevets en attente de Photon restent dans ce total : le lot suivant ne part que s'il en reste d'autres
+        const nextSkip = skip + skippedCount;
+        const hasMoreToProcess = remaining > nextSkip;
         let nextBatchTriggered = false;
         // Auto-invocation récursive si nécessaire
-        if (remaining > 0 && depth < MAX_RECURSION_DEPTH && madeProgress) {
-            const nextUrl = `${SUPABASE_URL}/functions/v1/geocode-all-brevets?limit=${limit}&depth=${depth + 1}${photonAvailable ? '' : '&photon=off'}`;
+        if (hasMoreToProcess && depth < MAX_RECURSION_DEPTH) {
+            const nextUrl = `${SUPABASE_URL}/functions/v1/geocode-all-brevets?limit=${limit}&depth=${depth + 1}${photonAvailable ? '' : '&photon=off'}${nextSkip > 0 ? `&skip=${nextSkip}` : ''}`;
             console.log(`🔵 Triggering next batch (depth ${depth + 1}), ${remaining} brevets remaining...`);
             fetch(nextUrl, {
                 method: 'POST',
@@ -303,7 +410,7 @@ Deno.serve(async (req) => {
                 }
             }).catch(err => console.error('🔴 Failed to trigger next batch:', err));
             nextBatchTriggered = true;
-        } else if (remaining > 0 && madeProgress) {
+        } else if (hasMoreToProcess) {
             console.log(`⚠️ Max recursion depth reached (${MAX_RECURSION_DEPTH}), ${remaining} brevets still remaining`);
         }
         const result = {
